@@ -833,24 +833,52 @@ def send_email(subject: str, html_body: str, config: dict) -> bool:
 
     server = cfg.get("smtp_server", "smtp.gmail.com")
     port = int(cfg.get("smtp_port", 465))
+    # Staged logging so a failure tells us WHERE it died:
+    #  - no "greeted OK" line  -> dropped at/before greeting = IP block, not auth
+    #  - "greeted OK" then a rejected/dropped login -> credential problem
     try:
+        log.info(f"Email: connecting to {server}:{port} "
+                 f"({'implicit SSL' if port == 465 else 'STARTTLS'}) ...")
         if port == 465:
             # Implicit TLS from the first byte. More reliable than STARTTLS from
-            # cloud runners (e.g. GitHub Actions), where the plaintext 587
-            # handshake is sometimes dropped ("Connection unexpectedly closed")
-            # before the STARTTLS upgrade completes.
-            with smtplib.SMTP_SSL(server, port, timeout=30) as s:
-                s.login(cfg["from_address"], app_password)
-                s.sendmail(cfg["from_address"], cfg["to_addresses"], msg.as_string())
+            # cloud runners, where the plaintext 587 handshake is sometimes
+            # dropped before the STARTTLS upgrade completes. (The greeting is
+            # read inside this constructor, so a pre-greeting drop raises here.)
+            s = smtplib.SMTP_SSL(server, port, timeout=30)
         else:
-            with smtplib.SMTP(server, port, timeout=30) as s:
-                s.ehlo()
-                s.starttls()
-                s.ehlo()
-                s.login(cfg["from_address"], app_password)
-                s.sendmail(cfg["from_address"], cfg["to_addresses"], msg.as_string())
+            s = smtplib.SMTP(server, port, timeout=30)
+            s.ehlo()
+            s.starttls()
+            s.ehlo()
+        log.info("Email: connected and server greeted OK; authenticating ...")
+        try:
+            s.login(cfg["from_address"], app_password)
+        except smtplib.SMTPAuthenticationError as e:
+            log.error("Email: Google REJECTED the login (SMTP code %s). The 16-char "
+                      "App Password is wrong, revoked, or was generated on a different "
+                      "Google account than the sender. Generate a fresh App Password "
+                      "for the EXACT sending account and update the EMAIL_PASSWORD "
+                      "secret." % getattr(e, "smtp_code", "?"))
+            try:
+                s.close()
+            except Exception:
+                pass
+            return False
+        log.info("Email: authenticated OK; sending message ...")
+        s.sendmail(cfg["from_address"], cfg["to_addresses"], msg.as_string())
+        try:
+            s.quit()
+        except Exception:
+            pass
         log.info(f"Email sent: {subject}")
         return True
+    except smtplib.SMTPServerDisconnected as e:
+        log.error(f"Email: the mail server closed the connection unexpectedly ({e}). "
+                  "If the 'greeted OK' line above did NOT appear, Google is refusing "
+                  "this GitHub runner's IP before login — an IP block, not your "
+                  "password, so a new App Password won't help. If it DID appear, the "
+                  "drop happened during login (treat it as a credential problem).")
+        return False
     except Exception as e:
         log.error(f"Email failed ({type(e).__name__}): {e}")
         return False
