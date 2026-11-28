@@ -10,7 +10,12 @@ on:
     - cron: "30 13 * * *"   # 08:30 ET (EST / winter)
     - cron: "0 22 * * *"    # 18:00 ET (EDT / summer)
     - cron: "0 23 * * *"    # 18:00 ET (EST / winter)
-  workflow_dispatch: {}      # manual "Run workflow" button for testing
+  workflow_dispatch:         # manual "Run workflow" button for testing
+    inputs:
+      test_email:
+        description: "Just send a test email (verify delivery) instead of a real sweep"
+        type: boolean
+        default: false
 
 permissions:
   contents: write            # to commit de-dup state back to the repo
@@ -37,7 +42,9 @@ jobs:
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           EMAIL_RECIPIENTS: ${{ secrets.EMAIL_RECIPIENTS }}
         run: |
-          if [ "${{ github.event_name }}" = "schedule" ]; then
+          if [ "${{ github.event.inputs.test_email }}" = "true" ]; then
+            python monitor.py --test-email
+          elif [ "${{ github.event_name }}" = "schedule" ]; then
             python monitor.py --scheduled
           else
             python monitor.py --once

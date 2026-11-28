@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import smtplib
+import sys
 import time
 from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
@@ -808,14 +809,21 @@ def format_heartbeat_email(watchlist: list, config: dict) -> tuple[str, str]:
     return subject, html
 
 
-def send_email(subject: str, html_body: str, config: dict) -> None:
+def send_email(subject: str, html_body: str, config: dict) -> bool:
+    """Send one HTML email. Returns True only if the message was actually handed
+    off to the mail server, False (with a logged reason) otherwise — so callers
+    can tell a real delivery from a silent failure and not claim success."""
     cfg = config["alert_settings"]["email"]
     if not cfg.get("enabled"):
-        return
-    if cfg["app_password"].startswith("YOUR_"):
+        return False
+    # Gmail App Passwords are displayed in four space-separated groups, but the
+    # spaces are NOT part of the password. Strip all whitespace so a value that
+    # was copied with the display spaces still authenticates.
+    app_password = "".join((cfg.get("app_password") or "").split())
+    if not app_password or app_password.startswith("YOUR_"):
         log.warning("Email not configured — printing alert to console instead")
         print(f"\n{'='*60}\n{subject}\n{'='*60}")
-        return
+        return False
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
@@ -823,14 +831,52 @@ def send_email(subject: str, html_body: str, config: dict) -> None:
     msg["To"] = ", ".join(cfg["to_addresses"])
     msg.attach(MIMEText(html_body, "html"))
 
+    server = cfg.get("smtp_server", "smtp.gmail.com")
+    port = int(cfg.get("smtp_port", 465))
     try:
-        with smtplib.SMTP(cfg["smtp_server"], cfg["smtp_port"]) as s:
-            s.starttls()
-            s.login(cfg["from_address"], cfg["app_password"])
-            s.sendmail(cfg["from_address"], cfg["to_addresses"], msg.as_string())
+        if port == 465:
+            # Implicit TLS from the first byte. More reliable than STARTTLS from
+            # cloud runners (e.g. GitHub Actions), where the plaintext 587
+            # handshake is sometimes dropped ("Connection unexpectedly closed")
+            # before the STARTTLS upgrade completes.
+            with smtplib.SMTP_SSL(server, port, timeout=30) as s:
+                s.login(cfg["from_address"], app_password)
+                s.sendmail(cfg["from_address"], cfg["to_addresses"], msg.as_string())
+        else:
+            with smtplib.SMTP(server, port, timeout=30) as s:
+                s.ehlo()
+                s.starttls()
+                s.ehlo()
+                s.login(cfg["from_address"], app_password)
+                s.sendmail(cfg["from_address"], cfg["to_addresses"], msg.as_string())
         log.info(f"Email sent: {subject}")
+        return True
     except Exception as e:
-        log.error(f"Email failed: {e}")
+        log.error(f"Email failed ({type(e).__name__}): {e}")
+        return False
+
+
+def send_test_email(config: dict) -> bool:
+    """Send a one-off test email immediately — bypassing the award sweep and the
+    heartbeat timer — so email delivery can be verified on demand (e.g. from the
+    GitHub Actions "Run workflow" button)."""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    subject = "Gov Microcap Stock Tracker — test email"
+    html = (
+        "<h2>Test email</h2>"
+        "<p>If you're reading this, the Gov Microcap Stock Tracker can send you "
+        "email successfully. Nothing else is wrong — real alerts and the weekly "
+        "all-quiet note use this same path.</p>"
+        f"<p style='color:#888'>Sent {now} · manual test, not a stock alert · "
+        "research/screening only, not a recommendation to buy or sell.</p>"
+    )
+    ok = send_email(subject, html, config)
+    if ok:
+        log.info("Test email sent successfully.")
+    else:
+        log.error("Test email FAILED — check the EMAIL_SENDER / EMAIL_PASSWORD "
+                  "secrets and the 'Email failed' line logged just above.")
+    return ok
 
 
 def send_slack(alerts: list, config: dict) -> None:
@@ -924,26 +970,35 @@ def run_monitor(ticker_filter: Optional[str] = None, days_override: Optional[int
 
     save_seen(seen)
 
+    email_ok = True
     if all_alerts:
         all_alerts.sort(key=lambda x: x["score"], reverse=True)
         subject, html = format_alert_email(all_alerts)
-        send_email(subject, html, config)
+        email_ok = send_email(subject, html, config)
         send_slack(all_alerts, config)
 
         # Save to output log
         log_file = BASE_DIR / "output" / f"alerts_{datetime.now().strftime('%Y%m%d_%H%M')}.json"
         save_json(log_file, all_alerts)
         log.info(f"Saved {len(all_alerts)} alerts to {log_file}")
-        record_heartbeat()  # a real digest is proof of life; resets the quiet timer
+        if email_ok:
+            record_heartbeat()  # a real digest is proof of life; resets the quiet timer
+        else:
+            log.error("Alert email FAILED to send — not marking the quiet timer; "
+                      "awards stay un-committed so the next run re-alerts them.")
     else:
         log.info("No new matching awards found this run.")
         if should_send_heartbeat(config):
             subject, html = format_heartbeat_email(watchlist, config)
-            send_email(subject, html, config)
-            record_heartbeat()
-            log.info("Sent all-quiet heartbeat email.")
+            email_ok = send_email(subject, html, config)
+            if email_ok:
+                record_heartbeat()
+                log.info("Sent all-quiet heartbeat email.")
+            else:
+                log.error("Heartbeat email FAILED to send — will retry next run.")
 
     log.info("=== Monitor run complete ===\n")
+    return email_ok
 
 
 def run_test_score(ticker: str) -> None:
@@ -1016,10 +1071,14 @@ def main():
     parser.add_argument("--days", type=int, metavar="N", help="Look back N days instead of the config default")
     parser.add_argument("--test-score", metavar="TICKER", help="Smoke test: score one synthetic award for TICKER and exit")
     parser.add_argument("--scheduled", action="store_true", help="Run one sweep ONLY if the current time is within a configured run window (for cron schedulers like GitHub Actions, whose cron is UTC and can't track DST)")
+    parser.add_argument("--test-email", action="store_true", help="Send a one-off test email immediately (verifies email delivery) and exit")
     args = parser.parse_args()
 
     log.info("Gov Microcap Stock Tracker starting...")
     config = load_config()
+
+    if args.test_email:
+        sys.exit(0 if send_test_email(config) else 1)
 
     if args.test_score:
         run_test_score(args.test_score)
@@ -1027,13 +1086,15 @@ def main():
 
     if args.scheduled:
         if _in_run_window(config):
-            run_monitor()
+            if run_monitor() is False:
+                sys.exit(1)  # email send failed — surface it as a red run
         else:
             log.info("Outside the scheduled Eastern run window; skipping this trigger.")
         return
 
     if args.once or args.ticker or args.days:
-        run_monitor(ticker_filter=args.ticker, days_override=args.days)
+        if run_monitor(ticker_filter=args.ticker, days_override=args.days) is False:
+            sys.exit(1)  # email send failed — surface it as a red run
         return
 
     # Continuous worker mode: run once on startup, then daily at the configured

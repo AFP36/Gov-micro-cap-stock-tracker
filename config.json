@@ -10,7 +10,7 @@
     "email": {
       "enabled": true,
       "smtp_server": "smtp.gmail.com",
-      "smtp_port": 587,
+      "smtp_port": 465,
       "from_address": "YOUR_GMAIL_ADDRESS",
       "to_addresses": ["YOUR_GMAIL_ADDRESS"],
       "app_password": "YOUR_APP_PASSWORD"
