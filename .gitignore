@@ -1,8 +1,10 @@
 logs/
 output/
-data/seen_awards.json
 data/cik_map.json
 __pycache__/
 *.pyc
 .env
-data/last_heartbeat.json
+
+# NOTE: data/seen_awards.json and data/last_heartbeat.json are intentionally
+# tracked now — the GitHub Actions scheduler commits them back after each run so
+# de-dup state persists between runs (GitHub runners are ephemeral, no disk).
