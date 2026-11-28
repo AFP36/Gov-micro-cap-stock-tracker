@@ -986,12 +986,36 @@ def run_test_score(ticker: str) -> None:
         log.info("Live agentic scoring succeeded ✅")
 
 
+def _in_run_window(config: dict, window_minutes: int = 45) -> bool:
+    """True if 'now' in the configured timezone is within window_minutes of any
+    run_at time. Lets a UTC cron (GitHub Actions) fire at both the EST and EDT
+    offsets while this only does real work at the true Eastern run times."""
+    cfg = config["alert_settings"]
+    run_times = cfg.get("run_at") or ["08:30", "18:00"]
+    tz = cfg.get("timezone", "America/New_York")
+    try:
+        import pytz
+        now = datetime.now(pytz.timezone(tz))
+    except Exception:
+        now = datetime.utcnow()
+    now_min = now.hour * 60 + now.minute
+    for t in run_times:
+        try:
+            hh, mm = (int(x) for x in t.split(":"))
+        except ValueError:
+            continue
+        if abs(now_min - (hh * 60 + mm)) <= window_minutes:
+            return True
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description="Gov Microcap Stock Tracker")
     parser.add_argument("--once", action="store_true", help="Run a single sweep then exit")
     parser.add_argument("--ticker", metavar="TICKER", help="Check a single ticker (e.g. --ticker KTOS)")
     parser.add_argument("--days", type=int, metavar="N", help="Look back N days instead of the config default")
     parser.add_argument("--test-score", metavar="TICKER", help="Smoke test: score one synthetic award for TICKER and exit")
+    parser.add_argument("--scheduled", action="store_true", help="Run one sweep ONLY if the current time is within a configured run window (for cron schedulers like GitHub Actions, whose cron is UTC and can't track DST)")
     args = parser.parse_args()
 
     log.info("Gov Microcap Stock Tracker starting...")
@@ -999,6 +1023,13 @@ def main():
 
     if args.test_score:
         run_test_score(args.test_score)
+        return
+
+    if args.scheduled:
+        if _in_run_window(config):
+            run_monitor()
+        else:
+            log.info("Outside the scheduled Eastern run window; skipping this trigger.")
         return
 
     if args.once or args.ticker or args.days:

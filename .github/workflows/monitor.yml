@@ -1,0 +1,55 @@
+name: Gov Microcap Stock Tracker
+
+# Runs the monitor on GitHub's schedule instead of a Render worker.
+# GitHub cron is UTC and does not track daylight saving, so we trigger at BOTH
+# the EST and EDT offsets for each run time; `monitor.py --scheduled` then does
+# real work only when it's actually ~08:30 or ~18:00 America/New_York.
+on:
+  schedule:
+    - cron: "30 12 * * *"   # 08:30 ET (EDT / summer)
+    - cron: "30 13 * * *"   # 08:30 ET (EST / winter)
+    - cron: "0 22 * * *"    # 18:00 ET (EDT / summer)
+    - cron: "0 23 * * *"    # 18:00 ET (EST / winter)
+  workflow_dispatch: {}      # manual "Run workflow" button for testing
+
+permissions:
+  contents: write            # to commit de-dup state back to the repo
+
+concurrency:
+  group: monitor-run
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run monitor
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          SAM_GOV_API_KEY: ${{ secrets.SAM_GOV_API_KEY }}
+          EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          EMAIL_RECIPIENTS: ${{ secrets.EMAIL_RECIPIENTS }}
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            python monitor.py --scheduled
+          else
+            python monitor.py --once
+          fi
+      - name: Persist de-dup state
+        run: |
+          if [ -n "$(git status --porcelain data/seen_awards.json data/last_heartbeat.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add data/seen_awards.json data/last_heartbeat.json
+            git commit -m "Update monitor de-dup state [skip ci]"
+            git push
+          else
+            echo "No state changes to commit."
+          fi
